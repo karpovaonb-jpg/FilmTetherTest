@@ -53,19 +53,35 @@ class TetherService : Service() {
       tid = 0
       cmd(0x1002, 1)                                   // OpenSession
       cmd(0x9201, 1, 0, 0); cmd(0x9201, 2, 0, 0)       // Sony handshake
-      cmd(0x9202, 0x12C); cmd(0x9201, 3, 0, 0)
+      cmd(0x9202, 0x12C, 1); cmd(0x9201, 3, 0, 0)
+      send(0x9205, 0xD25A, byteArrayOf(1))            // приоритет управления: приложение
       note("Жду снимки")
       val ev = ByteArray(64)
+      val handle = 0xFFFFC001.toInt()
+      var warned = false
+      var last = -1
       while (run) {
-        val n = con.bulkTransfer(epEv, ev, ev.size, 1000)
-        if (n < 0) { if (dev.deviceName !in usb.deviceList) error("камера отключена"); continue }
-        val b = ByteBuffer.wrap(ev).order(LITTLE_ENDIAN)
-        if (n < 16 || b.getShort(6).toInt() and 0xFFFF != 0xC201) continue
-        val handle = b.getInt(12)
+        con.bulkTransfer(epEv, ev, ev.size, 200)        // вычитываем события, чтобы не копились
+        if (dev.deviceName !in usb.deviceList) error("камера отключена")
+        val pending = inMemory(cmd(0x9209))             // опрашиваем свойства камеры
+        if (pending == null) {
+          if (!warned) note("Камера не сообщает о снимках (нет D215)")
+          warned = true
+          continue
+        }
+        if (last == -1) { last = pending; note("v4: жду снимки, D215=%04X".format(pending)) }
+        if (pending < 0x8000) continue
+        note("Забираю кадр…")
         cmd(0x1008, handle)                             // GetObjectInfo
         val data = cmd(0x1009, handle)                  // GetObject
+        note("Получено ${data.size / 1024} КБ")
         if (data.size > 2 && data[0] == 0xFF.toByte() && data[1] == 0xD8.toByte()) worker.execute {
-          try { Film.process(applicationContext, data); if (run) note("Обработано: ${++count}") }
+          try {
+            if (run) note("Обрабатываю кадр…")
+            val start = System.currentTimeMillis()
+            Film.process(applicationContext, data)
+            if (run) note("Обработано: ${++count}, за ${(System.currentTimeMillis() - start) / 1000} с")
+          }
           catch (e: Throwable) { if (run) note("Ошибка обработки: ${e.message}") }
         }
       }
@@ -73,11 +89,35 @@ class TetherService : Service() {
     } finally { con.close() }
   }
 
+  // свойство D215 (UINT16): старший бит означает, что кадр готов к передаче
+  private fun inMemory(d: ByteArray): Int? {
+    for (i in 0..d.size - 10) {
+      if (d[i] == 0x15.toByte() && d[i + 1] == 0xD2.toByte() && d[i + 2] == 4.toByte() && d[i + 3] == 0.toByte())
+        return (d[i + 8].toInt() and 255) or ((d[i + 9].toInt() and 255) shl 8)
+    }
+    return null
+  }
+
   private fun read(buf: ByteArray): Int {
     val n = con.bulkTransfer(epIn, buf, buf.size, 5000)
     if (n < 0) error("обрыв USB")
     return n
   }
+  // команда с отправкой данных камере
+  private fun send(code: Int, param: Int, value: ByteArray) {
+    val id = tid++
+    val c = ByteBuffer.allocate(16).order(LITTLE_ENDIAN)
+    c.putInt(16).putShort(1).putShort(code.toShort()).putInt(id).putInt(param)
+    val d = ByteBuffer.allocate(12 + value.size).order(LITTLE_ENDIAN)
+    d.putInt(12 + value.size).putShort(2).putShort(code.toShort()).putInt(id).put(value)
+    for (b in listOf(c.array(), d.array()))
+      if (con.bulkTransfer(epOut, b, b.size, 5000) != b.size) error("не отправилась команда")
+    val buf = ByteArray(512)
+    read(buf)
+    val r = ByteBuffer.wrap(buf).order(LITTLE_ENDIAN).getShort(6).toInt() and 0xFFFF
+    if (r != 0x2001) note("Камера ответила %04X на %04X".format(r, code))
+  }
+
   private fun cmd(code: Int, vararg params: Int): ByteArray {
     val len = 12 + 4 * params.size
     val out = ByteBuffer.allocate(len).order(LITTLE_ENDIAN)
